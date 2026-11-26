@@ -1,0 +1,100 @@
+
+#!/bin/bash
+
+# STEP 1: Logical backup and verification
+mkdir -p ~/backups
+
+pg_dump -Fc -f ~/backups/bootcamp.dump bootcamp
+
+pg_restore --list ~/backups/bootcamp.dump | head
+
+dropdb --if-exists bootcamp_check
+createdb bootcamp_check
+
+pg_restore -d bootcamp_check ~/backups/bootcamp.dump
+
+
+# STEP 2: WAL archiving and base backup
+sudo mkdir -p /var/lib/postgresql/wal_archive
+sudo chown postgres:postgres /var/lib/postgresql/wal_archive
+
+# Edit postgresql.conf and set:
+# wal_level = replica
+# archive_mode = on
+# archive_command = 'test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f'
+# max_wal_senders = 5
+
+sudo systemctl restart postgresql
+
+mkdir -p ~/backups/base
+pg_basebackup -D ~/backups/base -Ft -z -Xs -P
+
+
+# STEP 3: Simulate disaster
+psql -d bootcamp -c "SELECT clock_timestamp();"
+# Save the timestamp returned above.
+
+psql -d bootcamp -c "DELETE FROM students;"
+
+
+# STEP 3: Point-in-Time Recovery
+sudo systemctl stop postgresql
+
+sudo mv /var/lib/postgresql/16/main /var/lib/postgresql/16/main.bak
+
+sudo mkdir -p /var/lib/postgresql/16/main
+
+sudo tar -xzf ~/backups/base/base.tar.gz \
+-C /var/lib/postgresql/16/main
+
+sudo tar -xzf ~/backups/base/pg_wal.tar.gz \
+-C /var/lib/postgresql/16/main/pg_wal
+
+sudo chown -R postgres:postgres /var/lib/postgresql/16/main
+
+# Edit postgresql.conf and add:
+# restore_command = 'cp /var/lib/postgresql/wal_archive/%f %p'
+# recovery_target_time = 'PASTE_SAVED_TIMESTAMP'
+# recovery_target_action = 'promote'
+
+sudo -u postgres touch /var/lib/postgresql/16/main/recovery.signal
+
+sudo systemctl start postgresql
+
+# Verify recovery
+psql -d bootcamp -c "SELECT count(*) FROM students;"
+
+
+# STEP 4: Configure streaming replication
+
+psql -d postgres -c \
+"CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'reppass';"
+
+# Edit pg_hba.conf and add:
+# host replication replicator 127.0.0.1/32 scram-sha-256
+
+sudo systemctl reload postgresql
+
+# Create standby
+rm -rf ~/standby
+
+PGPASSWORD=reppass pg_basebackup \
+-h 127.0.0.1 \
+-U replicator \
+-D ~/standby \
+-R -P
+
+# Start standby on port 5433
+pg_ctl -D ~/standby -o "-p 5433" start
+
+
+# STEP 5: Monitor replication health
+
+psql -d postgres -c "
+SELECT application_name,
+       state,
+       pg_wal_lsn_diff(sent_lsn, replay_lsn) AS lag_bytes
+FROM pg_stat_replication;"
+
+psql -h 127.0.0.1 -p 5433 -d postgres \
+-c "SELECT pg_is_in_recovery();"
